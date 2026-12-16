@@ -295,13 +295,15 @@ existing Settings actions and do not by themselves create measurement warnings.
 
 ## Dashboard calculation cost
 
-Alert and largest-folder calculations snapshot tracked roots and saved readings
-once per evaluation. They do not rediscover cache folders for each saved entry.
-Growth filtering rejects unchanged/small/partial readings before testing ownership.
-AlertPanel and LargestFolders each compute their displayed list once per body,
-including badge styling and chart scale; child sorting also reuses one readings
-snapshot. These are local snapshots, so preference and measurement changes remain
-visible on the next evaluation without a persistent derived-state cache.
+Each root publishes a single batch of readings, diagnostics and protected paths
+on the main thread. It still saves after each root. The model retains the displayed
+ranking and the readings that meet the growth threshold. Assigning or editing
+readings invalidates both. The ranking also compares project, detected cache and
+extra roots (including labels) and the configured row count before reuse.
+
+Tracking and overlap checks still run against current roots for growth alerts.
+Free space and access warnings use the current values on each evaluation.
+No derived state is written to disk.
 
 ## Scan preparation and measurement history
 
@@ -474,5 +476,16 @@ or restart is performed. The existing one-second background-approval polling rem
 A single-flight guard skips concurrent preflight/reader work; cancellation revisions
 and pending membership reject stale results. Real grants resume once through the
 existing onGranted/Model queue. The timer stops with no pending requests and pauses
-for busy or uncertain readers. Persistent failure retains conditional quit/reopen
-advice; enabled registration is never treated as evidence of Full Disk Access.
+for busy or uncertain readers. A failed bridge connection gets one retry on the
+usual cadence. Further automatic probes wait at least 30, 60, 120, 240 and then
+300 seconds after consecutive failures, using system uptime. Any access reply
+or disabling the reader resets this delay. A confirmed permission request retains
+its normal polling interval. The reader stops its one-second timer when neither
+background approval nor a measurement is pending.
+
+A pending scanner failure offers Retry scanner and Background settings in its
+existing alert. Retry uses the normal reader reconciliation and bypasses the delay.
+Only the readiness callback queues a resumed measurement. The alert never offers
+retry when completion is uncertain. Opening background settings does not imply
+a Full Disk Access review. Persistent failure retains conditional quit/reopen
+advice. Enabled registration is never treated as evidence of Full Disk Access.

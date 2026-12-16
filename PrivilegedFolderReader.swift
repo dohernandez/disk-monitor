@@ -40,12 +40,19 @@ final class PrivilegedFolderReader {
     private var measurementID = UUID()
     private var started: TimeInterval = 0
     private var measuring = false
-    private var now: TimeInterval { ProcessInfo.processInfo.systemUptime }
+    private let uptime: () -> TimeInterval
+    private var now: TimeInterval { uptime() }
+    private var checkDelay: TimeInterval = 0
+    private var nextCheck: TimeInterval = 0
+    var automaticCheckDue: Bool { now >= nextCheck }
+    private func resetCheckDelay() { checkDelay = 0; nextCheck = 0 }
     private var host: URL { Bundle.main.bundleURL }
     var canAutomaticallyMeasure: Bool {
         enabled && ready && packageValid && registration == 1 && failure == nil && !needsAccess && !uncertain
     }
-    init(preferences: UserDefaults, registrationIdentity: String = PrivilegedFolderReader.currentRegistrationIdentity, operation: ((String, @escaping (BridgeMessage) -> Void) -> Void)? = nil) {
+    init(preferences: UserDefaults, registrationIdentity: String = PrivilegedFolderReader.currentRegistrationIdentity,
+         uptime: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }, operation: ((String, @escaping (BridgeMessage) -> Void) -> Void)? = nil) {
+        self.uptime = uptime
         self.registrationIdentity = registrationIdentity
         self.operationOverride = operation
         self.preferences = preferences
@@ -139,7 +146,7 @@ final class PrivilegedFolderReader {
     /// FolderAccess supplies whether the current tracked roots need this capability.
     func setEnabled(_ value: Bool, completion: (() -> Void)? = nil) {
         enabled = value; ready = false; failure = nil; lifecycleRevision += 1
-        if !value { registrationDenied = false }
+        if !value { registrationDenied = false; resetCheckDelay() }
         if let completion { lifecycleCallbacks.append(completion) }
         reconcile()
     }
@@ -215,6 +222,14 @@ final class PrivilegedFolderReader {
     private func validateAccess() {
         run("check") { reply in
             guard self.activeRevision == self.lifecycleRevision else { self.finishReconciliation(); return }
+            // A failed connection can consume the entire ten-second deadline.
+            // Allow one prompt retry, then space out automatic attempts only.
+            if reply.event == "access" {
+                self.resetCheckDelay()
+            } else {
+                self.nextCheck = self.now + self.checkDelay
+                self.checkDelay = min(300, max(30, self.checkDelay * 2))
+            }
             self.needsAccess = reply.event == "access" && reply.status == 1
             self.failure = reply.event == "access" ? nil : (reply.error ?? "Could not connect to the folder reader")
             self.ready = reply.event == "access" && reply.status == 0
@@ -340,18 +355,20 @@ final class PrivilegedFolderReader {
         RunLoop.main.add(timer!, forMode: .common)
     }
     private func tick() {
-        if busy || now < retryAt + 1 { onChange?() }
         if busy {
-            if !measuring && now - started >= 15 {
+            if !measuring && !uncertain && now - started >= 15 {
                 // Includes bridge startup; no claim that an unobserved request stopped.
                 uncertain = true; onChange?()
             }
-        } else if needsBackgroundApproval {
-            if enabled && !reconciling {
+        } else if enabled && needsBackgroundApproval {
+            if !reconciling {
                 refreshAvailability {
                     if self.enabled && self.registration == 1 { self.setEnabled(true) }
                 }
             }
+        } else {
+            timer?.invalidate()
+            timer = nil
         }
     }
 

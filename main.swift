@@ -61,7 +61,7 @@ func sizeText(_ bytes: Int64) -> String {
     let f = ByteCountFormatter(); f.countStyle = .binary; f.allowedUnits = [.useGB, .useMB, .useKB]; return f.string(fromByteCount: bytes)
 }
 struct Reading: Codable { var bytes: Int64; var previous: Int64?; var date: Date; var incomplete: Bool? = nil; var scanError: String? = nil; var protectedOnly: Bool? = nil; var administratorMeasured: Bool? = nil; var missing: Bool? = nil }
-struct Root: Codable, Identifiable { var path: String; var title: String; var id: String { path } }
+struct Root: Codable, Identifiable, Equatable { var path: String; var title: String; var id: String { path } }
 // These are suggestions to take to macOS, never a mirror of its Search Privacy list.
 enum SpotlightSuggestions {
     static let preferenceKey = "spotlightCustomSuggestions"
@@ -210,7 +210,17 @@ enum DefaultFolders {
 
 }
 final class Model: ObservableObject {
-    @Published var readings: [String: Reading] = [:]
+    // UI-only updates can be frequent. Keep just the displayed rows and the
+    // sparse set of growth candidates, never a second full readings snapshot.
+    private struct RankingKey: Equatable {
+        let projects, caches, extras: [Root]
+        let count: Int
+    }
+    private var ranking: (key: RankingKey, rows: [Root])?
+    private var growthCandidates: [String: Reading]?
+    @Published var readings: [String: Reading] = [:] {
+        didSet { ranking = nil; growthCandidates = nil }
+    }
     @Published var extras: [Root] = []
     @Published var expanded: Set<String> = []
     @Published var childCache: [String: [Root]] = [:]
@@ -328,7 +338,7 @@ final class Model: ObservableObject {
         var restoredSettings = false
         if (try? PrivateReadings.prepare(saveURL)) != nil, let data = try? Data(contentsOf: saveURL), let saved = try? JSONDecoder().decode(Saved.self, from: data) { readings = saved.readings; extras = saved.extras; projectPath = saved.projectPath; excludedPaths = Set(saved.excludedPaths ?? []); projects = saved.projects; customCaches = saved.customCaches ?? []; largestCount = (1...50).contains(saved.largestCount ?? 5) ? (saved.largestCount ?? 5) : 5; status = "Showing saved folder measurements"; restoredSettings = true }
         if !restoredSettings { excludedPaths.insert(spotlightPath) }
-        lastMeasuredAt = readings.values.map(\.date).max()
+        lastMeasuredAt = readings.values.lazy.map(\.date).max()
         refreshCapacity()
         scheduleTimers()
     }
@@ -427,12 +437,19 @@ final class Model: ObservableObject {
         if isProtected(path) { return "Protected by macOS" }
         return measurementError(path) == nil ? "Not scanned" : "Unreadable"
     }
+    private var largeIncreases: [String: Reading] {
+        if let growthCandidates { return growthCandidates }
+        let candidates = readings.filter { _, reading in
+            guard reading.missing != true, reading.incomplete != true, let previous = reading.previous else { return false }
+            return reading.bytes - previous >= 10 * gib
+        }
+        growthCandidates = candidates
+        return candidates
+    }
     private var checkingGrowthPaths = false
     func refreshMissingGrowthPaths() {
         guard !checkingGrowthPaths else { return }
-        let snapshot = readings.filter { _, value in
-            value.missing != true && value.incomplete != true && value.previous != nil && value.bytes - value.previous! >= 10 * gib
-        }
+        let snapshot = largeIncreases
         guard !snapshot.isEmpty else { return }
         checkingGrowthPaths = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -473,10 +490,7 @@ final class Model: ObservableObject {
         }
         // Resolve roots once, not once per saved reading (which also probed the filesystem).
         let rootPaths = roots.map(\.path)
-        let snapshot = readings
-        let growth = snapshot.filter { path, reading in
-            guard reading.missing != true, reading.incomplete != true,
-                  let previous = reading.previous, reading.bytes - previous >= 10 * gib else { return false }
+        let growth = largeIncreases.filter { path, _ in
             return rootPaths.contains { path == $0 || path.hasPrefix($0 + "/") }
         }.sorted {
             ($0.value.bytes - $0.value.previous!) > ($1.value.bytes - $1.value.previous!)
@@ -524,6 +538,9 @@ final class Model: ObservableObject {
         let projects = projectRoots
         let cacheRoots = caches
         let extraRoots = extras
+        // Resolve detected caches first so changes on disk also invalidate the ranking.
+        let key = RankingKey(projects: projects, caches: cacheRoots, extras: extraRoots, count: largestCount)
+        if let ranking, ranking.key == key { return ranking.rows }
         let rootPaths = (projects + cacheRoots + extraRoots).map(\.path)
         let snapshot = readings
         let projectPaths = projects.map(\.path)
@@ -546,10 +563,12 @@ final class Model: ObservableObject {
             selected.append(path)
             if selected.count == largestCount { break }
         }
-        return selected.map { path in
+        let rows = selected.map { path in
             let title = cacheRoots.first(where: { $0.path == path })?.title ?? (path as NSString).lastPathComponent
             return Root(path: path, title: title)
         }
+        ranking = (key, rows)
+        return rows
     }
     func reveal(_ path: String) {
         let roots = trackedRoots
@@ -604,6 +623,36 @@ final class Model: ObservableObject {
         }
         return started ? "Scan finished · \(Date().formatted(date: .omitted, time: .shortened))" : "No folders scanned · saved sizes kept"
     }
+    // Merge a root locally. Publishing dictionary mutations for every du row
+    // repeatedly copies the saved history and invalidates the entire dashboard.
+    func applyMeasurement(_ measurement: FolderAccess.Result, for root: Root) {
+        let result = measurement.scan
+        var updated = readings
+        var diagnostics = errors
+        var protected = protectedPaths.filter { $0 != root.path && !$0.hasPrefix(root.path + "/") }
+        func apply(_ path: String, bytes: Int64?) {
+            let denied = result.protectedOnly(for: path)
+            if denied { protected.insert(path) }
+            let error = result.error(for: path)
+            diagnostics[path] = error
+            if let bytes {
+                updated[path] = mergedReading(old: updated[path], bytes: bytes, error: error,
+                                              date: measurement.date, protectedOnly: denied, elevated: measurement.elevated)
+            }
+        }
+        for (path, bytes) in result.values { apply(path, bytes: bytes) }
+        for path in result.failures.keys where result.values[path] == nil { apply(path, bytes: nil) }
+        if result.values[root.path] == nil {
+            if result.protectedOnly(for: root.path) { protected.insert(root.path) }
+            diagnostics[root.path] = result.error
+        }
+        errors = diagnostics
+        protectedPaths = protected
+        if !result.values.isEmpty {
+            readings = updated
+            lastMeasuredAt = max(lastMeasuredAt ?? measurement.date, measurement.date)
+        }
+    }
     private func performScan(_ roots: [Root], reportingRoots: [Root]? = nil) {
         guard !scanning else { return }
         guard !folderAccess.uncertain else { status = "Restart your Mac · scanner completion unconfirmed"; return }
@@ -629,21 +678,7 @@ final class Model: ObservableObject {
                     if result.protectedOnly(for: root.path) {
                         self.folderAccess.reportDenied(root)
                     }
-                    let affectedPaths = Set(result.values.keys).union(result.failures.keys).union([root.path])
-                    self.protectedPaths = self.protectedPaths.filter { $0 != root.path && !$0.hasPrefix(root.path + "/") }
-                    for path in affectedPaths {
-                        if result.protectedOnly(for: path) { self.protectedPaths.insert(path) }
-                        if let error = result.error(for: path) { self.errors[path] = error }
-                        else { self.errors.removeValue(forKey: path) }
-                    }
-                    if let error = result.error { self.errors[root.path] = error }
-                    else { self.errors.removeValue(forKey: root.path) }
-                    for (path, bytes) in result.values {
-                        let pathError=result.error(for:path)
-                        if let pathError=pathError {self.errors[path]=pathError} else {self.errors.removeValue(forKey:path)}
-                        self.readings[path]=mergedReading(old:self.readings[path],bytes:bytes,error:pathError,date:measurement.date,protectedOnly:result.protectedOnly(for:path),elevated:measurement.elevated)
-                    }
-                    if !result.values.isEmpty { self.lastMeasuredAt = max(self.lastMeasuredAt ?? measurement.date, measurement.date) }
+                    self.applyMeasurement(measurement, for: root)
                     let cachedPaths = self.childCache.keys.filter { $0 == root.path || $0.hasPrefix(root.path + "/") }
                     for path in cachedPaths {
                         self.childCache.removeValue(forKey: path)
@@ -895,19 +930,30 @@ struct AlertPanel: View {
                     }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(Palette.surface, in: RoundedRectangle(cornerRadius: 8))
                 }
                 ForEach(alerts) { alert in
-                    Button {
-                        if let path = alert.path { model.reveal(path) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Button {
+                            if let path = alert.path { model.reveal(path) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Image(systemName:alert.symbol).foregroundStyle(alert.color)
+                                    Text(alert.title).font(.system(size: 12, weight: .semibold))
+                                    Spacer()
+                                    if alert.path != nil { Image(systemName: "chevron.right").font(.system(size: 9)) }
+                                }
+                                Text(alert.detail).font(.system(size: 10)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
+                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        if alert.measurementIssue, let path = alert.path, model.folderAccess.failedScanner(for: path) != nil {
                             HStack {
-                                Image(systemName:alert.symbol).foregroundStyle(alert.color)
-                                Text(alert.title).font(.system(size: 12, weight: .semibold))
-                                Spacer()
-                                if alert.path != nil { Image(systemName: "chevron.right").font(.system(size: 9)) }
-                            }
-                            Text(alert.detail).font(.system(size: 10)).foregroundStyle(Palette.secondary).fixedSize(horizontal: false, vertical: true)
-                        }.padding(10).frame(maxWidth: .infinity, alignment: .leading).background(alert.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8)).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
+                                Button(model.folderAccess.checkingScanner ? "Checking…" : "Retry scanner") {
+                                    model.folderAccess.retryScanner(for: path)
+                                }.disabled(model.folderAccess.checkingScanner)
+                                Button("Background settings…") { model.folderAccess.openBackgroundSettings() }
+                            }.controlSize(.small)
+                        }
+                    }.padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(alert.color.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
                 Text("Free-space alerts update every \(intervalText(model.diskInterval)). Growth and scan alerts update after folder scans.").font(.system(size: 9)).foregroundStyle(Palette.secondary)
             }

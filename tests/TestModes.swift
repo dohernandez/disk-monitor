@@ -2,6 +2,7 @@
 // -D DISK_MONITOR_TESTS); release builds contain none of this code.
 #if DISK_MONITOR_TESTS
 import Cocoa
+import Combine
 import SwiftUI
 import ServiceManagement
 
@@ -473,6 +474,59 @@ func runTestMode() throws -> Bool {
         gate.willOpenSettings(fullDiskAccess: true); gate.returnedFromSettings()
         gate.cancel(ordinary.path)
         precondition(gate.restartGuidance(for: ordinary.path) == nil)
+        // A connection timeout is actionable without guessing a missing permission.
+        do {
+            var clock: TimeInterval = 100
+            var events: [String] = []
+            var callbacks: [(BridgeMessage) -> Void] = []
+            let transport = PrivilegedFolderReader(preferences: prefs, uptime: { clock }) { event, reply in
+                events.append(event); callbacks.append(reply)
+            }
+            let access = FolderAccess(preferences: prefs, reader: transport, probe: { _ in .available })
+            var resumptions = 0
+            access.onGranted = { roots in
+                precondition(roots.map(\.path) == [indexPath])
+                resumptions += 1
+            }
+            func reply(_ message: BridgeMessage) {
+                precondition(callbacks.count == 1)
+                callbacks.removeFirst()(message)
+            }
+            let enabled = BridgeMessage(event: "status", status: 1)
+            let timeout = BridgeMessage(event: "launchFailed", error: "Scanner connection timed out")
+            access.synchronize([protectedRoot])
+            reply(enabled); reply(timeout)
+            precondition(access.permissionGroups.isEmpty && access.failedScanner(for: indexPath) == protectedRoot)
+            precondition(access.failedScanner(for: ordinary.path) == nil)
+            for delay in [30, 60, 120, 240, 300, 300] {
+                access.recheckPendingAccess()
+                reply(enabled); reply(timeout)
+                clock += Double(delay) - 1
+                access.recheckPendingAccess()
+                precondition(callbacks.isEmpty && !transport.automaticCheckDue)
+                clock += 1
+                precondition(transport.automaticCheckDue)
+            }
+            access.recheckPendingAccess()
+            reply(enabled); reply(timeout)
+            access.retryScanner(for: indexPath)
+            access.retryScanner(for: indexPath)
+            precondition(access.checkingScanner)
+            reply(enabled); reply(BridgeMessage(event: "access", status: 1))
+            precondition(access.failedScanner(for: indexPath) == nil && transport.automaticCheckDue)
+            precondition(access.permissionGroups.map(\.requirement) == [.fileAccess] && resumptions == 0)
+            access.recheckPendingAccess()
+            reply(enabled); reply(timeout)
+            access.retryScanner(for: indexPath)
+            reply(enabled); reply(BridgeMessage(event: "access", status: 0))
+            access.retryScanner(for: indexPath)
+            precondition(resumptions == 1 && callbacks.isEmpty && access.requirements.isEmpty)
+            precondition(events.allSatisfy { $0 == "status" || $0 == "check" })
+            access.prepare([protectedRoot], requestIfNeeded: false) { _ in }
+            access.cancel(indexPath)
+            access.retryScanner(for: indexPath)
+            precondition(callbacks.isEmpty)
+        }
         // A fresh application instance performs the normal startup check. No restart
         // suggestion is persisted or permission approval assumed across launches.
         do {
@@ -782,6 +836,32 @@ func runTestMode() throws -> Bool {
             precondition(largest.count == 5 && largest.first?.path == performanceRoot + "/repo-1999")
         }
         print("PERFORMANCE: 2000 saved readings, 3 alert/ranking evaluations: \(Date().timeIntervalSince(renderStart)) seconds")
+        do {
+            performanceModel.largestCount = 2
+            precondition(performanceModel.largestFolders.count == 2)
+            let first = performanceRoot + "/repo-0"
+            let second = performanceRoot + "/repo-1"
+            var publications = 0
+            let subscription = performanceModel.$readings.dropFirst().sink { _ in publications += 1 }
+            let batch = ScanResult(values: [first: 3000 * gib, second: 2500 * gib], error: nil)
+            let fixtureRoot = performanceModel.projectRoots[0]
+            performanceModel.applyMeasurement(.init(scan: batch, date: Date()), for: fixtureRoot)
+            precondition(publications == 1 && performanceModel.largestFolders.map(\.path) == [first, second])
+            precondition(Set(performanceModel.alerts.compactMap(\.path)) == [first, second])
+            let partial = scopedScanResult(values: [first: 1, second: 2], root: performanceRoot, detail: "du: " + first + ": Permission denied")
+            performanceModel.applyMeasurement(.init(scan: partial, date: Date()), for: fixtureRoot)
+            precondition(publications == 2 && performanceModel.readings[first]?.bytes == 3000 * gib)
+            precondition(performanceModel.isProtected(first) && !performanceModel.isProtected(second))
+            precondition(performanceModel.errors[second] == nil && performanceModel.readings[second]?.bytes == 2)
+            precondition(performanceModel.alerts.compactMap(\.path) == [first])
+            performanceModel.projects = []
+            precondition(performanceModel.largestFolders.isEmpty && performanceModel.alerts.isEmpty)
+            performanceModel.customCaches = [Root(path: first, title: "Original")]
+            precondition(performanceModel.largestFolders.first?.title == "Original")
+            performanceModel.customCaches[0].title = "Renamed"
+            precondition(performanceModel.largestFolders.first?.title == "Renamed")
+            subscription.cancel()
+        }
         try fm.removeItem(at: root)
         print("PASS: scanner, folders, scan/queue states, alerts, configurable timers and preference persistence")
         return true

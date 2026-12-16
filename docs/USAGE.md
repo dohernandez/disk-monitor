@@ -299,7 +299,16 @@ checks and later scans remain quiet for that folder; a new failure brings the
 warning back. Other folders still waiting for access remain visible. Cancelling
 or returning an old saved size does not count as successful access verification.
 
-While access is pending, a lightweight check runs every five seconds, separately
+For a **Spotlight index** connection timeout, choose **Retry scanner** in
+**Needs Attention** to check again immediately. **Background settings…** opens
+Login Items & Extensions so you can review background access. A timeout alone
+cannot identify a missing permission. If macOS reports that a specific approval
+is required, use its existing permission card. The previous size stays visible.
+
+Repeated connection failures slow automatic retries to at most one every five
+minutes. A response from the scanner restores normal checking.
+
+While permission approval is pending, a lightweight check runs every five seconds, separately
 from folder-size scans. Background approval retains its existing one-second status
 poll. Checks do not overlap or repeatedly register the scanner, and stop once the
 pending access is resolved. A newly readable folder clears its request and resumes
