@@ -66,6 +66,7 @@ final class FolderAccess {
     private func observe(_ root: Root, _ activity: Activity, protected: Bool = false) {
         guard protected || observations[root.path] != nil || PrivilegedFolderReader.supports(root.path)
                 || root.path.hasSuffix("/Library/Caches") else { return }
+        if let previous = observations[root.path], previous.root == root, previous.activity == activity { return }
         observations[root.path] = Observation(root: root, activity: activity)
         if case .verified = activity { verifiedPaths.insert(root.path) }
         if case .attention = activity { verifiedPaths.remove(root.path) }
@@ -165,8 +166,11 @@ final class FolderAccess {
     }
     func recheckPendingAccess() {
         guard !recheckingAccess, preparing == 0, !reader.busy, !reader.uncertain else { return }
-        let roots = pending.values.filter { requirements[$0.path] != .backgroundApproval }
-        guard !roots.isEmpty else { updateAccessTimer(); return }
+        let roots = pending.values.filter { root in
+            requirements[root.path] != .backgroundApproval &&
+                (!PrivilegedFolderReader.supports(root.path) || reader.automaticCheckDue)
+        }
+        guard !roots.isEmpty else { return }
         recheckingAccess = true
         let tokens = revisions
         let ordinary = roots.filter { !PrivilegedFolderReader.supports($0.path) }
@@ -297,7 +301,7 @@ final class FolderAccess {
         switch requirement {
         case .fileAccess: observe(root, .attention("Full Disk Access is required. If already enabled, quit and reopen Disk Monitor, then retry."), protected: true)
         case .backgroundApproval: observe(root, .attention("Background approval is required in Login Items & Extensions."), protected: true)
-        case .failed(let error): observe(root, .attention(error + " If permissions are enabled, quit and reopen Disk Monitor, then retry."))
+        case .failed(let error): observe(root, .attention(error + (error.hasSuffix(".") ? " " : ". ") + "If permissions are enabled, quit and reopen Disk Monitor, then retry."))
         case nil: observe(root, .ready)
         }
         updateAccessTimer()
@@ -338,10 +342,27 @@ final class FolderAccess {
         }
     }
     func reportDenied(_ root: Root) { pending[root.path] = root; requirements[root.path] = .fileAccess; observeRequirement(root, .fileAccess); updateAccessTimer(); onChange?() }
+    // A connection failure does not establish which, if any, permission is missing.
+    func failedScanner(for path: String) -> Root? {
+        guard PrivilegedFolderReader.supports(path), case .failed = requirements[path],
+              reader.enabled, !reader.uncertain else { return nil }
+        return pending[path]
+    }
+    var checkingScanner: Bool { reader.reconciling || reader.busy }
+    func retryScanner(for path: String) {
+        guard let root = failedScanner(for: path), !checkingScanner else { return }
+        // The normal readiness callback resumes the pending root once in the model's scan slot.
+        reader.setEnabled(true)
+        if reader.reconciling { observe(root, .checking) }
+    }
+    func openBackgroundSettings() {
+        willOpenSettings()
+        SMAppService.openSystemSettingsLoginItems()
+    }
     func openSettings(for root: Root) {
-        willOpenSettings(fullDiskAccess: requirements[root.path] != .backgroundApproval)
-        if requirements[root.path] == .backgroundApproval { SMAppService.openSystemSettingsLoginItems() }
-        else { NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!) }
+        if requirements[root.path] == .backgroundApproval { openBackgroundSettings(); return }
+        willOpenSettings(fullDiskAccess: true)
+        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!)
     }
     func willOpenSettings(fullDiskAccess: Bool = false) {
         waitingForSettings = true

@@ -208,6 +208,7 @@ See [usage](docs/USAGE.md#spotlight-exclusion-controls) and
 A status panel below the dashboard header stays visible while you scroll. It
 distinguishes access checks, connection attempts and scans in progress. Each folder
 leaves the panel after its first successful scan; routine scans stay quiet unless
-access fails again. Pending access is rechecked every five seconds, independently
-of the folder-scan interval. If permissions are already enabled but checks still
-fail, the panel suggests quitting and reopening Disk Monitor.
+access fails again. Pending file access is rechecked every five seconds. Repeated
+scanner connection failures slow automatic retries to conserve resources. Use
+**Retry scanner** or **Background settings…** in the Spotlight index alert.
+A connection timeout alone does not establish a missing permission.

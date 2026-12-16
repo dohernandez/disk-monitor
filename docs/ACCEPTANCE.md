@@ -266,10 +266,21 @@ No separate repair, registration or verification buttons should appear.
 - Pending permission approval alone does not create a yellow badge. Existing
   Settings actions remain available. Check row layout manually after installation.
 
+- With a timed-out Spotlight connection, verify the existing failure card offers
+  Retry scanner and Background settings. The title still reveals the folder.
+  Verify a disabled retry during a check and no retry for unconfirmed completion.
+  Review settings without changing permissions and confirm the timeout remains
+  until an actual response. A permission response must restore the right group.
+- Inject repeated connection failures and advance the clock. Check the retry
+  delay caps at five minutes, manual retry bypasses the delay, duplicate clicks
+  issue one request, and recovery resumes exactly once.
+
 ## Large saved histories
 
 - The self-test evaluates alerts and largest-folder ranking three times over 2,000
   temporary saved readings, checks the results and prints elapsed time for comparison.
+  Verify one readings publication per root, reranking after new measurements,
+  changed limits, roots and labels, and growth invalidation after a partial scan.
   Existing tests cover tracking changes, overlap suppression, deleted paths, warning
   priority and settings persistence. No monitored folders are scanned for this test.
 - With a large real history, manually check opening the menu popup and scrolling,
